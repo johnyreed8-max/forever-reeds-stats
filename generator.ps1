@@ -8,6 +8,11 @@ $now      = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $tz)
 $updated  = $now.ToString('dd.MM.yyyy HH:mm:ss', $inv)
 $todayStr = $now.ToString('yyyy-MM-dd', $inv)
  
+# Začátek aktuálního serveru. Starší události (např. z dřívějšího serveru) se ignorují.
+# Jde přepsat proměnnou prostředí SERVER_START (formát yyyy-MM-dd).
+$serverStartStr = if ($env:SERVER_START) { $env:SERVER_START } else { '2026-01-24' }
+$serverStart    = [DateTime]::ParseExact($serverStartStr, 'yyyy-MM-dd', $inv)
+ 
 $historyFolder = 'stats_history'
 $logsFolder    = 'logs'
 $null = New-Item -ItemType Directory -Force -Path 'stats', $historyFolder, $logsFolder
@@ -162,6 +167,7 @@ function Read-LogLines([string]$path) {
 # Stejná smrt se tak nikdy nezapíše dvakrát pod různými daty a staré duplicity se samy sloučí.
 $deathMap = @{}
 function Set-Death([DateTime]$when, [string]$n, [string]$m, [bool]$auth) {
+    if ($when -lt $serverStart) { return }                 # z dřívějšího serveru
     $key = $when.ToString('HH:mm:ss', $inv) + "|$n|$m"
     $old = $deathMap[$key]
     if ($old -and $old.a -and -not $auth) { return }      # autoritativní záznam se odhadem nepřepisuje
@@ -218,6 +224,7 @@ foreach ($lf in $logFiles) {
         }
     } else {
         $day = [DateTime]::ParseExact($lf.Name.Substring(0, 10), 'yyyy-MM-dd', $inv)
+        if ($day -lt $serverStart) { continue }            # log z dřívějšího serveru
     }
     foreach ($line in (Read-LogLines $lf.FullName)) {
         if ($line -match $deathRe) {
@@ -248,6 +255,7 @@ $deathsFrom = if ($deaths.Count -gt 0) { $deaths[-1].t.Substring(0, 10) } else {
 # datum z archivu je autoritativní, odhad z latest.log se při příštím běhu přepíše.
 $sessMap = @{}
 function Set-Session([string]$n, [DateTime]$a, [DateTime]$b, [bool]$auth) {
+    if ($a -lt $serverStart) { return }                    # z dřívějšího serveru
     $dur = ($b - $a).TotalMinutes
     if ($dur -le 0 -or $dur -gt 960) { return }            # nesmysl (chybějící řádek v logu)
     $key = "$n|" + $a.ToString('HH:mm:ss', $inv) + '|' + $b.ToString('HH:mm:ss', $inv)
