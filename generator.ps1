@@ -1,17 +1,17 @@
 $ErrorActionPreference = 'Stop'
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
-
+ 
 # --- Čas (Praha, hlídá letní/zimní čas) ---
 try { $tz = [TimeZoneInfo]::FindSystemTimeZoneById('Europe/Prague') }
 catch { $tz = [TimeZoneInfo]::FindSystemTimeZoneById('Central Europe Standard Time') }
 $now      = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $tz)
 $updated  = $now.ToString('dd.MM.yyyy HH:mm:ss', $inv)
 $todayStr = $now.ToString('yyyy-MM-dd', $inv)
-
+ 
 $historyFolder = 'stats_history'
 $logsFolder    = 'logs'
 $null = New-Item -ItemType Directory -Force -Path 'stats', $historyFolder, $logsFolder
-
+ 
 # --- UUID -> nick ---
 $jmena = @{
     '10d807ae-f713-4d9d-966d-a6e7b4bddafd' = 'dufe_com'
@@ -21,7 +21,7 @@ $jmena = @{
     'aa14ea23-012a-48b8-b39d-3e280496e83a' = 'Johny_Reed'
     'bd265486-b561-4510-860c-76a0bc9ea3ae' = 'ettelwen'
 }
-
+ 
 # --- NAČTENÍ VŠECH STATISTIK (kategorie/klíč -> hodnota) ---
 $players = [ordered]@{}
 foreach ($file in (Get-ChildItem 'stats/*.json' -ErrorAction SilentlyContinue)) {
@@ -40,9 +40,9 @@ foreach ($file in (Get-ChildItem 'stats/*.json' -ErrorAction SilentlyContinue)) 
     }
     $players[$nick] = $flat
 }
-
+ 
 if ($players.Count -eq 0) { throw 'Nenalezeny žádné soubory statistik, index.html se nepřepisuje.' }
-
+ 
 # =====================================================================
 # --- LOGY ZE SERVERU: stažení z FTP (/logs) ---
 # Údaje se berou z proměnných prostředí (GitHub Secrets):
@@ -60,7 +60,7 @@ $ftpHost     = $env:FTP_HOST
 $ftpLogsCandidates = if ($env:FTP_LOGS_PATH) { @($env:FTP_LOGS_PATH) } else { @('/minecraft/Forever Reeds/logs', '/logs') }
 $ftpLogsCandidates = @($ftpLogsCandidates | ForEach-Object { '/' + $_.Trim('/') })
 $ftpSsl      = ($env:FTP_SSL -eq 'true' -or $env:FTP_SSL -eq '1')
-
+ 
 function New-FtpRequest([string]$path, [string]$method) {
     $req = [System.Net.FtpWebRequest]::Create("ftp://$ftpHost$path")
     $req.Method           = $method
@@ -73,7 +73,7 @@ function New-FtpRequest([string]$path, [string]$method) {
     $req.ReadWriteTimeout = 60000
     return $req
 }
-
+ 
 function Get-FtpListing([string]$dir) {
     $resp = (New-FtpRequest "$dir/" 'NLST').GetResponse()
     try {
@@ -82,7 +82,7 @@ function Get-FtpListing([string]$dir) {
     } finally { $resp.Dispose() }
     return @($txt -split "`r?`n" | Where-Object { $_ -ne '' } | ForEach-Object { ($_ -split '/')[-1] })
 }
-
+ 
 function Get-FtpFile([string]$remote, [string]$local) {
     $tmp = "$local.part"
     $resp = (New-FtpRequest $remote 'RETR').GetResponse()
@@ -93,12 +93,12 @@ function Get-FtpFile([string]$remote, [string]$local) {
     } finally { $resp.Dispose() }
     Move-Item -Path $tmp -Destination $local -Force
 }
-
+ 
 function Get-FtpModified([string]$remote) {
     $resp = (New-FtpRequest $remote 'MDTM').GetResponse()
     try { return $resp.LastModified.ToUniversalTime() } finally { $resp.Dispose() }
 }
-
+ 
 $ftpDownloaded = 0
 if ($ftpHost -and $env:FTP_USER) {
     try {
@@ -138,11 +138,11 @@ if ($ftpHost -and $env:FTP_USER) {
 } else {
     Write-Host 'FTP_HOST nenastaveno – logy se berou z lokální složky logs/ (stahuje je krok workflow) a z uložené historie.'
 }
-
+ 
 # --- SMRTI HRÁČŮ Z LOGŮ SERVERU ---
 # Řádek smrti: "[čas] [Server thread/INFO]: [System chat: ]Nick <zpráva o smrti>"
 $deathRe = '^\[(\d{2}:\d{2}:\d{2})\] \[[^\]]*/INFO\]: (?:System chat: )?([A-Za-z0-9_]{3,16}) ((?:was (?!kicked|banned)|fell |drowned|died|burned to death|tried to |suffocated|starved|withered|hit the ground|went up in flames|walked into|experienced |blew up|froze|discovered |didn.t want|left the world).*)$'
-
+ 
 function Read-LogLines([string]$path) {
     if ($path -like '*.gz') {
         $fs = [System.IO.File]::OpenRead($path)
@@ -155,104 +155,155 @@ function Read-LogLines([string]$path) {
         Get-Content -Path $path -Encoding utf8
     }
 }
-
-$deathsAll  = New-Object System.Collections.Generic.List[object]
-$deathSeen  = @{}
-
-function Add-Death([string]$ts, [string]$t, [string]$n, [string]$m) {
-    $key = "$ts|$n|$m"
-    if ($deathSeen.ContainsKey($key)) { return }          # ochrana proti duplicitám
-    $deathSeen[$key] = $true
-    $deathsAll.Add([ordered]@{ ts = $ts; t = $t; n = $n; m = $m })
+ 
+# Identita smrti = (čas v rámci dne | nick | zpráva). Datum se k ní dopočítá:
+#  - z názvu archivního logu (spolehlivé => "autoritativní"),
+#  - u latest.log jen odhadem (dnes / včera podle času). Jakmile se událost objeví v archivu, odhad se přepíše.
+# Stejná smrt se tak nikdy nezapíše dvakrát pod různými daty a staré duplicity se samy sloučí.
+$deathMap = @{}
+function Set-Death([DateTime]$when, [string]$n, [string]$m, [bool]$auth) {
+    $key = $when.ToString('HH:mm:ss', $inv) + "|$n|$m"
+    $old = $deathMap[$key]
+    if ($old -and $old.a -and -not $auth) { return }      # autoritativní záznam se odhadem nepřepisuje
+    $deathMap[$key] = [ordered]@{
+        ts = $when.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+        t  = $when.ToString('dd.MM.yyyy HH:mm:ss', $inv)
+        n  = $n
+        m  = $m
+        a  = $auth
+    }
 }
-
+ 
 # 1) dříve uložená historie (smrti zůstanou, i kdyby server staré logy smazal)
 $deathsHistoryFile = Join-Path $historyFolder 'deaths.json'
 if (Test-Path $deathsHistoryFile) {
     try {
         foreach ($h in @(Get-Content -Path $deathsHistoryFile -Raw | ConvertFrom-Json)) {
-            Add-Death $h.ts $h.t $h.n $h.m
+            try {
+                $w = [DateTime]::ParseExact([string]$h.ts, 'yyyy-MM-dd HH:mm:ss', $inv)
+                Set-Death $w ([string]$h.n) ([string]$h.m) ([bool]$h.a)
+            } catch { }
         }
     } catch { Write-Warning "deaths.json se nepodařilo načíst: $($_.Exception.Message)" }
 }
-
+ 
 # 2) všechny lokální logy
 $logFiles = @(Get-ChildItem $logsFolder -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(\d{4}-\d{2}-\d{2}-\d+\.log\.gz|latest\.log)$' })
 # soubory chronologicky (2026-10-03-2 před 2026-10-03-10, latest.log nakonec)
 $logFiles = @($logFiles | Sort-Object { if ($_.Name -match '^(\d{4}-\d{2}-\d{2})-(\d+)\.log\.gz$') { "$($Matches[1])-" + $Matches[2].PadLeft(4, '0') } else { '9999' } })
-
+ 
 $joinRe = '^\[(\d{2}:\d{2}:\d{2})\] \[[^\]]*/INFO\]: (?:System chat: )?([A-Za-z0-9_]{3,16}) (joined|left) the game$'
 $stopRe = '^\[(\d{2}:\d{2}:\d{2})\] \[[^\]]*/INFO\]: (?:System chat: )?Stopping (?:the )?server$'
 $events = New-Object System.Collections.Generic.List[object]
-
-foreach ($lf in $logFiles) {
-    if ($lf.Name -match '^(\d{4}-\d{2}-\d{2})-\d+\.log\.gz$') {
-        $day = [DateTime]::ParseExact($Matches[1], 'yyyy-MM-dd', $inv)
+ 
+$nowTod = $now.TimeOfDay
+function Resolve-LogTime([TimeSpan]$tod, [bool]$isLatest, $day) {
+    # latest.log obsahuje jen dnešek (a těsně po půlnoci ještě včerejšek) -> datum se odhadne z času
+    if ($isLatest) {
+        $base = if ($tod -le $nowTod) { $now.Date } else { $now.Date.AddDays(-1) }
     } else {
-        $day = [TimeZoneInfo]::ConvertTimeFromUtc($lf.LastWriteTimeUtc, $tz).Date
+        $base = $day
+    }
+    return $base.Add($tod)
+}
+ 
+foreach ($lf in $logFiles) {
+    $isLatest = ($lf.Name -eq 'latest.log')
+    $day = $null
+    if ($isLatest) {
+        # Datum se NEBERE z času souboru. Starý latest.log (server dlouho neběžel) se přeskočí, načte se z archivu.
+        if (([DateTime]::UtcNow - $lf.LastWriteTimeUtc).TotalHours -gt 36) {
+            Write-Host 'latest.log je starší než 36 h, přeskakuji (události se načtou z archivu).'
+            continue
+        }
+    } else {
+        $day = [DateTime]::ParseExact($lf.Name.Substring(0, 10), 'yyyy-MM-dd', $inv)
     }
     foreach ($line in (Read-LogLines $lf.FullName)) {
         if ($line -match $deathRe) {
-            $when = $day.Add([TimeSpan]::Parse($Matches[1], $inv))
-            Add-Death $when.ToString('yyyy-MM-dd HH:mm:ss', $inv) $when.ToString('dd.MM.yyyy HH:mm:ss', $inv) $Matches[2] $Matches[3]
+            $tod = [TimeSpan]::Parse($Matches[1], $inv)
+            Set-Death (Resolve-LogTime $tod $isLatest $day) $Matches[2] $Matches[3] (-not $isLatest)
         } elseif ($line -match $joinRe) {
-            $events.Add(@{ w = $day.Add([TimeSpan]::Parse($Matches[1], $inv)); k = $Matches[3]; n = $Matches[2] })
+            $tod = [TimeSpan]::Parse($Matches[1], $inv)
+            $events.Add(@{ w = (Resolve-LogTime $tod $isLatest $day); k = $Matches[3]; n = $Matches[2]; a = (-not $isLatest) })
         } elseif ($line -match $stopRe) {
-            $events.Add(@{ w = $day.Add([TimeSpan]::Parse($Matches[1], $inv)); k = 'stop'; n = '' })
+            $tod = [TimeSpan]::Parse($Matches[1], $inv)
+            $events.Add(@{ w = (Resolve-LogTime $tod $isLatest $day); k = 'stop'; n = ''; a = (-not $isLatest) })
         }
     }
 }
-
-[object[]]$deaths = @($deathsAll | Sort-Object { $_.ts } -Descending)
+ 
+[object[]]$deathsStore = @($deathMap.Values | Sort-Object { $_.ts } -Descending)
+[object[]]$deaths = @($deathsStore | ForEach-Object { [ordered]@{ ts = $_.ts; t = $_.t; n = $_.n; m = $_.m } })
 $deathsFrom = if ($deaths.Count -gt 0) { $deaths[-1].t.Substring(0, 10) } else { '' }
-
+ 
 # 3) uložení historie
 [System.IO.File]::WriteAllText(
     (Join-Path (Get-Location) $deathsHistoryFile),
-    (ConvertTo-Json -InputObject $deaths -Depth 3 -Compress),
+    (ConvertTo-Json -InputObject $deathsStore -Depth 3 -Compress),
     [System.Text.UTF8Encoding]::new($false))
-
+ 
 # --- SEZENÍ HRÁČŮ (joined/left) + AKTIVITA ---
-$sessSeen = @{}
-$sessAll  = New-Object System.Collections.Generic.List[object]
-
-function Add-SessionRaw([string]$n, [string]$s, [string]$e) {
-    $key = "$n|$s|$e"
-    if ($sessSeen.ContainsKey($key)) { return }
-    $sessSeen[$key] = $true
-    $sessAll.Add([ordered]@{ n = $n; s = $s; e = $e })
-}
-function Add-Session([string]$n, [DateTime]$a, [DateTime]$b) {
+# Stejný princip jako u smrtí: identita sezení = (hráč | začátek v rámci dne | konec v rámci dne),
+# datum z archivu je autoritativní, odhad z latest.log se při příštím běhu přepíše.
+$sessMap = @{}
+function Set-Session([string]$n, [DateTime]$a, [DateTime]$b, [bool]$auth) {
     $dur = ($b - $a).TotalMinutes
     if ($dur -le 0 -or $dur -gt 960) { return }            # nesmysl (chybějící řádek v logu)
-    Add-SessionRaw $n $a.ToString('yyyy-MM-dd HH:mm:ss', $inv) $b.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+    $key = "$n|" + $a.ToString('HH:mm:ss', $inv) + '|' + $b.ToString('HH:mm:ss', $inv)
+    $old = $sessMap[$key]
+    if ($old -and $old.a -and -not $auth) { return }
+    $sessMap[$key] = [ordered]@{
+        n = $n
+        s = $a.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+        e = $b.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+        a = $auth
+    }
 }
-
+ 
 # 1) uložená historie sezení
 $sessHistoryFile = Join-Path $historyFolder 'sessions.json'
 if (Test-Path $sessHistoryFile) {
     try {
-        foreach ($h in @(Get-Content -Path $sessHistoryFile -Raw | ConvertFrom-Json)) { Add-SessionRaw $h.n $h.s $h.e }
+        foreach ($h in @(Get-Content -Path $sessHistoryFile -Raw | ConvertFrom-Json)) {
+            try {
+                $sa = [DateTime]::ParseExact([string]$h.s, 'yyyy-MM-dd HH:mm:ss', $inv)
+                $sb = [DateTime]::ParseExact([string]$h.e, 'yyyy-MM-dd HH:mm:ss', $inv)
+                Set-Session ([string]$h.n) $sa $sb ([bool]$h.a)
+            } catch { }
+        }
     } catch { Write-Warning "sessions.json se nepodařilo načíst: $($_.Exception.Message)" }
 }
-
+ 
 # 2) sezení z lokálních logů (nedokončená sezení se zahodí; hráč online se dopočítá příště)
 $openS = @{}
 foreach ($ev in $events) {
     switch ($ev.k) {
-        'joined' { $openS[$ev.n] = $ev.w }                  # předchozí nedokončené (pád serveru) se zahodí
-        'left'   { if ($openS.ContainsKey($ev.n)) { Add-Session $ev.n $openS[$ev.n] $ev.w; $openS.Remove($ev.n) } }
-        'stop'   { foreach ($pn in @($openS.Keys)) { Add-Session $pn $openS[$pn] $ev.w }; $openS.Clear() }
+        'joined' { $openS[$ev.n] = @{ w = $ev.w; a = $ev.a } }          # předchozí nedokončené (pád serveru) se zahodí
+        'left'   {
+            if ($openS.ContainsKey($ev.n)) {
+                $o = $openS[$ev.n]
+                Set-Session $ev.n $o.w $ev.w ($o.a -and $ev.a)
+                $openS.Remove($ev.n)
+            }
+        }
+        'stop'   {
+            foreach ($pn in @($openS.Keys)) {
+                $o = $openS[$pn]
+                Set-Session $pn $o.w $ev.w ($o.a -and $ev.a)
+            }
+            $openS.Clear()
+        }
     }
 }
-[object[]]$sessions = @($sessAll | Sort-Object { $_.s })
-
+[object[]]$sessions = @($sessMap.Values | Sort-Object { $_.s })
+ 
 # 3) uložení historie sezení
 [System.IO.File]::WriteAllText(
     (Join-Path (Get-Location) $sessHistoryFile),
     (ConvertTo-Json -InputObject $sessions -Depth 3 -Compress),
     [System.Text.UTF8Encoding]::new($false))
-
+ 
 # 4) agregace: minuty podle (den v týdnu × hodina) a podle dne, pro každého hráče
 $actHours = @{}; $actDays = @{}; $actSess = @{}
 foreach ($se in $sessions) {
@@ -282,7 +333,7 @@ foreach ($pn in ($actHours.Keys | Sort-Object)) {
     $aSess[$pn] = $actSess[$pn]
 }
 $activity = [ordered]@{ hours = $aHours; days = $aDays; sessions = $aSess }
-
+ 
 # --- SNAPSHOT: jednou denně (první běh dne = stav na začátku dne) ---
 $snapFile = Join-Path $historyFolder "snap_$todayStr.json"
 if (-not (Test-Path $snapFile)) {
@@ -291,14 +342,14 @@ if (-not (Test-Path $snapFile)) {
         players = $players
     } | ConvertTo-Json -Depth 6 -Compress | Set-Content -Path $snapFile -Encoding utf8
 }
-
+ 
 # Ponecháme posledních 45 snapshotů
 $snaps = @(Get-ChildItem "$historyFolder/snap_*.json" | Sort-Object Name)
 if ($snaps.Count -gt 45) {
     $snaps | Select-Object -First ($snaps.Count - 45) | Remove-Item -Force
     $snaps = @(Get-ChildItem "$historyFolder/snap_*.json" | Sort-Object Name)
 }
-
+ 
 # --- VÝPOČET ZMĚN OPROTI SNAPSHOTU ---
 function Get-Baseline([int]$daysBack) {
     $target = $now.Date.AddDays(-$daysBack).ToString('yyyy-MM-dd', $inv)
@@ -308,7 +359,7 @@ function Get-Baseline([int]$daysBack) {
     $raw = Get-Content -Path $cand.FullName -Raw | ConvertFrom-Json -AsHashtable
     return @{ since = $raw.taken; exact = $exact; players = $raw.players }
 }
-
+ 
 function Get-Delta($basePlayers) {
     $res = [ordered]@{}
     foreach ($nick in $players.Keys) {
@@ -324,7 +375,7 @@ function Get-Delta($basePlayers) {
     }
     return $res
 }
-
+ 
 $periods = [ordered]@{}
 foreach ($def in @(@('day', 0), @('week', 6), @('month', 29))) {
     $b = Get-Baseline $def[1]
@@ -334,10 +385,10 @@ foreach ($def in @(@('day', 0), @('week', 6), @('month', 29))) {
         delta = (Get-Delta $b.players)
     }
 }
-
+ 
 $avatars = [ordered]@{}
 foreach ($kv in $jmena.GetEnumerator()) { $avatars[$kv.Value] = $kv.Key }
-
+ 
 $data = [ordered]@{
     updated    = $updated
     current    = $players
@@ -348,7 +399,7 @@ $data = [ordered]@{
     avatars    = $avatars
 }
 $dataJson = ($data | ConvertTo-Json -Depth 10 -Compress).Replace('</', '<\/')
-
+ 
 # --- HTML ŠABLONA ---
 $template = @'
 <!DOCTYPE html>
@@ -370,22 +421,22 @@ $template = @'
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; }
   body { background: var(--bg); color: var(--text); font-family: 'IBM Plex Sans', system-ui, 'Segoe UI', sans-serif; }
-
+ 
   .app { height: 100%; display: flex; flex-direction: column; gap: clamp(8px, 1.4vh, 14px); padding: clamp(10px, 2vh, 24px) clamp(10px, 2vw, 32px); }
-
+ 
   header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   .brand h1 { margin: 0; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-weight: 800; font-size: clamp(20px, 3.4vh, 32px); letter-spacing: -0.02em; line-height: 1.1; }
   .update-time { margin-top: 4px; color: var(--muted); font-size: clamp(11px, 1.5vh, 13px); display: flex; align-items: center; gap: 8px; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); animation: pulse 2.4s ease-out infinite; }
   @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(61,220,151,.55); } 70% { box-shadow: 0 0 0 7px rgba(61,220,151,0); } 100% { box-shadow: 0 0 0 0 rgba(61,220,151,0); } }
   @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
-
+ 
   .tabs { display: inline-flex; gap: 2px; padding: 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   .tab-btn { font: inherit; font-weight: 500; font-size: clamp(12px, 1.7vh, 14px); color: var(--muted); background: transparent; border: 0; padding: 7px 14px; border-radius: 8px; cursor: pointer; white-space: nowrap; transition: background .15s, color .15s; }
   .tab-btn:hover { color: var(--text); background: var(--panel-2); }
   .tab-btn:focus-visible, .ctl:focus-visible { outline: 2px solid var(--emerald); outline-offset: 2px; }
   .tab-btn.active { background: var(--emerald); color: #08261a; font-weight: 600; }
-
+ 
   .toolbar { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; }
   .note { color: var(--muted); font-size: clamp(11px, 1.5vh, 13px); }
   .spacer { flex: 1; }
@@ -400,14 +451,14 @@ $template = @'
   .switch input:checked + .slider { background: var(--emerald); border-color: var(--emerald); }
   .switch input:checked + .slider::after { transform: translateX(16px); background: #08261a; }
   .switch input:focus-visible + .slider { outline: 2px solid var(--emerald); outline-offset: 2px; }
-
+ 
   main { flex: 1; min-height: 0; }
   .view { height: 100%; }
   .card { height: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: auto; }
   .card.map { overflow: hidden; }
   .card iframe { width: 100%; height: 100%; border: 0; display: block; }
   .empty { padding: 40px; text-align: center; color: var(--muted); }
-
+ 
   table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: clamp(11px, 1.8vh, 15px); font-variant-numeric: tabular-nums; }
   table.fit { height: 100%; min-height: 540px; }
   table.tall td { height: 34px; }
@@ -415,14 +466,14 @@ $template = @'
   tbody tr:last-child td { border-bottom: 0; }
   thead th { position: sticky; top: 0; z-index: 2; background: var(--panel-2); height: 40px; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-weight: 700; font-size: clamp(12px, 1.9vh, 16px); color: var(--text); }
   tbody tr:hover td { background: rgba(255,255,255,.035); }
-
+ 
   .stat-name { width: clamp(170px, 17vw, 250px); color: var(--muted); font-weight: 500; position: sticky; left: 0; z-index: 1; background: var(--panel); border-right: 1px solid var(--line); }
   thead th.stat-name { z-index: 3; background: var(--panel-2); color: var(--muted); }
   tbody tr:hover td.stat-name { background: #1e2430; }
-
+ 
   .server-total { color: var(--emerald); font-weight: 600; background: rgba(61,220,151,.06); }
   thead th.server-total { background: #1f3a33; color: var(--emerald); }
-
+ 
   td.r1 { color: var(--gold); font-weight: 600; background: rgba(244,201,93,.08); }
   tbody td { color: var(--gray); }
   td.r2 { color: var(--silver); }
@@ -433,7 +484,7 @@ $template = @'
   td.r1 .unit, td.r2 .unit { color: inherit; opacity: .7; }
   tr.grp td { background: var(--panel-2); color: var(--emerald); font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-weight: 700; height: 34px; }
   tr.grp:hover td { background: var(--panel-2); }
-
+ 
   .fun { padding: clamp(10px, 1.6vh, 18px); display: flex; flex-direction: column; gap: 12px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
   .kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
@@ -451,14 +502,14 @@ $template = @'
   .bar { grid-column: 2 / 4; height: 3px; border-radius: 2px; background: var(--line); margin-top: 3px; }
   .bar i { display: block; height: 100%; border-radius: 2px; background: var(--emerald); }
   .none { color: var(--muted); font-size: 13px; padding: 6px 0; }
-
+ 
   /* záložka Overview (dashboard) */
   .ov-head { padding: 2px 2px 4px; }
   .ov-head h2 { margin: 0 0 3px; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-weight: 800; font-size: clamp(17px, 2.6vh, 22px); }
   .ov-head p { margin: 0; color: var(--muted); font-size: 13px; }
   .ov-section { display: flex; flex-direction: column; margin-top: 2px; }
   .ov-section > h3 { margin: 0 0 8px; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-size: 13px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
-
+ 
   .roster { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
   .rp { display: flex; align-items: center; gap: 10px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; }
   .rp-av { position: relative; width: 38px; height: 38px; border-radius: 10px; flex: none; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; color: #08261a; font-family: 'Bricolage Grotesque', system-ui, sans-serif; overflow: hidden; }
@@ -466,7 +517,7 @@ $template = @'
   .rp-name { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 5px; overflow: hidden; }
   .rp-name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rp-sub { color: var(--muted); font-size: 12px; margin-top: 1px; }
-
+ 
   .ov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
   .ov-tile { text-align: left; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 14px; cursor: pointer; color: var(--text); font: inherit; transition: border-color .15s, transform .15s; }
   .ov-tile:hover { border-color: var(--emerald); transform: translateY(-1px); }
@@ -474,7 +525,7 @@ $template = @'
   .ov-tile .ti { font-size: 20px; line-height: 1; }
   .ov-tile h4 { margin: 8px 0 2px; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-size: 14px; }
   .ov-tile p { margin: 0; color: var(--muted); font-size: 12px; }
-
+ 
   .ov-deaths { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
   .ov-deaths .dr { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
   .ov-deaths .dr:last-child { border-bottom: 0; }
@@ -483,9 +534,9 @@ $template = @'
   .ov-deaths .dr .cause { color: var(--gray); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ov-more { align-self: flex-start; margin-top: 10px; background: transparent; border: 1px solid var(--line); color: var(--muted); font: inherit; font-size: 12px; padding: 7px 14px; border-radius: 999px; cursor: pointer; }
   .ov-more:hover { color: var(--text); border-color: var(--emerald); }
-
+ 
   [hidden] { display: none !important; }
-
+ 
   /* karty statistik (používají se na telefonu) */
   .sg { margin: 16px 2px 6px; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-size: 15px; font-weight: 700; color: var(--emerald); }
   .sc { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 10px 8px; margin-bottom: 8px; }
@@ -504,7 +555,7 @@ $template = @'
   details.more > summary { list-style: none; cursor: pointer; color: var(--muted); font-size: 13px; padding: 8px 8px 4px; }
   details.more > summary::-webkit-details-marker { display: none; }
   details.more[open] > summary { color: var(--text); }
-
+ 
   /* záložka Deaths */
   .dtw { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
   table.dt { table-layout: auto; min-width: 360px; }
@@ -512,7 +563,7 @@ $template = @'
   table.dt td.when { color: var(--muted); }
   table.dt td.who { color: var(--emerald); font-weight: 600; }
   table.dt tbody td { height: 34px; }
-
+ 
   /* záložka Activity */
   .apanel { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
   .apanel h3 { margin: 0; font-family: 'Bricolage Grotesque', system-ui, sans-serif; font-size: 15px; font-weight: 700; }
@@ -531,17 +582,17 @@ $template = @'
   .cal .d.nil { background: transparent; }
   .legend { display: flex; align-items: center; gap: 4px; margin-top: 8px; color: var(--muted); font-size: 11px; }
   .legend i { width: 13px; height: 13px; border-radius: 3px; display: inline-block; }
-
+ 
   @media (max-width: 720px) {
     html, body { height: auto; min-height: 100%; overflow: auto; -webkit-text-size-adjust: 100%; }
     .app { height: auto; min-height: 100vh; min-height: 100dvh; padding: 12px 12px calc(76px + env(safe-area-inset-bottom)); gap: 10px; }
     header { gap: 4px; }
     .brand h1 { font-size: 22px; }
     .update-time { font-size: 12px; margin-top: 2px; }
-
+ 
     #main-tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; display: flex; gap: 0; border-radius: 0; border-width: 1px 0 0 0; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: rgba(26,31,40,.96); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
     #main-tabs .tab-btn { flex: 1; padding: 10px 2px; text-align: center; font-size: 12px; line-height: 1.2; white-space: normal; }
-
+ 
     .toolbar { display: contents; }
     #period-tabs { display: flex; position: sticky; top: 8px; z-index: 30; box-shadow: 0 0 0 8px var(--bg); }
     #period-tabs .tab-btn { flex: 1; padding: 10px 2px; text-align: center; font-size: 13px; }
@@ -550,7 +601,7 @@ $template = @'
     .controls { width: 100%; }
     input.ctl { flex: 1; width: auto; min-width: 0; font-size: 16px; }
     select.ctl { flex: 1 1 100%; max-width: none; width: 100%; font-size: 16px; }
-
+ 
     main { flex: 1; }
     .view { height: auto; }
     .card { height: auto; overflow: visible; background: none; border: 0; border-radius: 0; }
@@ -577,7 +628,7 @@ $template = @'
       <button class="tab-btn" data-view="map">World map 🗺️</button>
     </nav>
   </header>
-
+ 
   <div class="toolbar" id="toolbar">
     <nav class="tabs" id="period-tabs">
       <button class="tab-btn" data-period="all">Lifetime 🏆</button>
@@ -599,25 +650,25 @@ $template = @'
       <select class="ctl" id="actPlayer" aria-label="Player"></select>
     </div>
   </div>
-
+ 
   <main>
     <section class="view" id="view-data"><div class="card" id="content"></div></section>
     <section class="view" id="view-map" style="display:none"><div class="card map"><iframe id="map-frame" data-src="mapa/index.html" title="World map"></iframe></div></section>
   </main>
 </div>
-
+ 
 <script>
 (function () {
   'use strict';
   var DATA = __DATA__;
-
+ 
   var PERIOD_LABEL = { all: 'Lifetime', month: 'last 30 days', week: 'last 7 days', day: 'today' };
   var STATE_KEYS = { 'custom/time_since_death': 1, 'custom/time_since_rest': 1 };
   var CAT_NAMES = { highlights: '★ Highlights', custom: 'General', mined: 'Mined', crafted: 'Crafted', used: 'Used', broken: 'Broken', picked_up: 'Picked up', dropped: 'Dropped', killed: 'Killed', killed_by: 'Killed by' };
   var CAT_ORDER = ['highlights', 'custom', 'mined', 'crafted', 'used', 'broken', 'picked_up', 'dropped', 'killed', 'killed_by'];
   var NOT_PLACED = /minecart|boat|sword|axe|pickaxe|shovel|hoe|shear|flint|bucket|potion|apple|stew|bread|pie|beef|pork|chicken|mutton|salmon|cod|cookie|carrot|potato|kelp|melon|berries|soup/;
   var MEDAL = { 1: '👑', 2: '🥈', 3: '🥉' };
-
+ 
   var CURATED = [
     { k: 'hours',      label: '⏱️ Time Played', time: true },
     { k: 'deaths',     label: '💀 Deaths', low: true },
@@ -637,7 +688,7 @@ $template = @'
     { k: 'bred',       label: '🐄 Animals Bred' },
     { k: 'quit',       label: '🚪 Games Quit' }
   ];
-
+ 
   function rate(x, d) { return d.hours >= 0.1 ? x / d.hours : null; }
   var FUN = [
     { i: '⛏️', t: 'Strip miner', s: 'blocks mined per hour', dec: 0, u: '/h', f: function (d) { return rate(d.mined, d); } },
@@ -653,13 +704,13 @@ $template = @'
     { i: '🥊', t: 'Glass cannon', s: 'damage dealt per 1 HP taken', dec: 2, u: '×', f: function (d) { return d.dmgTaken > 0 ? d.dmgDealt / d.dmgTaken : null; } },
     { i: '🎣', t: 'Angler', s: 'fish caught per hour', dec: 1, u: '/h', f: function (d) { return rate(d.fish, d); } }
   ];
-
+ 
   var ui = { view: 'overview', period: 'all', showAll: false, q: '', cat: '', dp: '', ap: '' };
   var mq = window.matchMedia ? window.matchMedia('(max-width: 720px)') : { matches: false };
   function isMobile() { return mq.matches; }
   var cache = {};
   window.__goto = function (v, p) { ui.view = v; if (p) ui.period = p; update(); window.scrollTo(0, 0); };
-
+ 
   function el(id) { return document.getElementById(id); }
   function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
   // Barvy nicků (Minecraft chat barvy)
@@ -682,7 +733,7 @@ $template = @'
     return fmts[dec].format(v);
   }
   function pretty(name) { return name.replace(/_/g, ' ').replace(/\b\w/g, function (c) { return c.toUpperCase(); }); }
-
+ 
   function sumPrefix(p, prefix, skip) {
     var s = 0;
     for (var k in p) {
@@ -690,7 +741,7 @@ $template = @'
     }
     return s;
   }
-
+ 
   function derive(p) {
     function g(k) { return p[k] || 0; }
     var ticks = g('custom/play_time') || g('custom/play_one_minute');
@@ -717,7 +768,7 @@ $template = @'
       fish: g('custom/fish_caught')
     };
   }
-
+ 
   function valuesFor(period) {
     if (cache[period]) return cache[period];
     var out = {};
@@ -733,7 +784,7 @@ $template = @'
     cache[period] = out;
     return out;
   }
-
+ 
   function keyInfo(key) {
     var i = key.indexOf('/');
     var cat = key.slice(0, i), name = key.slice(i + 1);
@@ -745,7 +796,7 @@ $template = @'
     }
     return info;
   }
-
+ 
   function curatedRows(vals, nicks) {
     var D = {};
     nicks.forEach(function (n) { D[n] = derive(vals[n]); });
@@ -755,7 +806,7 @@ $template = @'
       return { cat: 'highlights', label: def.label, vals: v, total: def.noTotal ? null : tot, dec: def.dec || 0, unit: def.unit || '', time: !!def.time, low: !!def.low, medals: true };
     });
   }
-
+ 
   function rawRows(vals, nicks) {
     var keys = {};
     nicks.forEach(function (n) { for (var k in vals[n]) keys[k] = 1; });
@@ -772,7 +823,7 @@ $template = @'
     });
     return rows;
   }
-
+ 
   function ranks(row, nicks) {
     var vs = nicks.map(function (n) { return row.vals[n]; });
     var uniq = vs.filter(function (v, i) { return vs.indexOf(v) === i; }).sort(function (a, b) { return row.low ? a - b : b - a; });
@@ -786,19 +837,19 @@ $template = @'
     });
     return res;
   }
-
+ 
   function fmtVal(row, v) {
     if (row.time) return fmt(v, 1) + ' h / ' + fmt(v / 24, 1) + ' d';
     var s = fmt(v, row.dec);
     return row.unit ? s + '<span class="unit"> ' + row.unit + '</span>' : s;
   }
-
+ 
   function sortedNicks(vals) {
     var nicks = Object.keys(vals), h = {};
     nicks.forEach(function (n) { h[n] = derive(vals[n]).hours; });
     return nicks.sort(function (a, b) { return h[b] - h[a]; });
   }
-
+ 
   function viewStatsMobile(rows, nicks) {
     var h = '', lastCat = null;
     rows.forEach(function (row) {
@@ -827,11 +878,11 @@ $template = @'
     });
     return h;
   }
-
+ 
   function viewStats(vals, nicks) {
     var rows = curatedRows(vals, nicks);
     if (ui.showAll) rows = rows.concat(rawRows(vals, nicks));
-
+ 
     var present = {};
     rows.forEach(function (r) { present[r.cat] = 1; });
     var cats = CAT_ORDER.filter(function (c) { return present[c]; });
@@ -841,7 +892,7 @@ $template = @'
     sel.innerHTML = opts;
     if (!present[ui.cat]) ui.cat = '';
     sel.value = ui.cat;
-
+ 
     var q = ui.q.trim().toLowerCase();
     rows = rows.filter(function (r) {
       if (ui.cat && r.cat !== ui.cat) return false;
@@ -849,15 +900,15 @@ $template = @'
       return true;
     });
     if (!rows.length) return '<div class="empty">No stats match your filter.</div>';
-
+ 
     if (isMobile()) return viewStatsMobile(rows, nicks);
-
+ 
     var fit = rows.length <= 20;
     var minW = 200 + nicks.length * 130 + 140;
     var h = '<table class="' + (fit ? 'fit' : 'tall') + '" style="min-width:' + minW + 'px"><thead><tr><th class="stat-name">Statistic</th>';
     nicks.forEach(function (n) { h += '<th class="player-header" title="' + esc(n) + '">' + nick(n) + '</th>'; });
     h += '<th class="server-total">Server total</th></tr></thead><tbody>';
-
+ 
     var lastCat = null;
     rows.forEach(function (row) {
       if (ui.showAll && row.cat !== lastCat) {
@@ -876,7 +927,7 @@ $template = @'
     });
     return h + '</tbody></table>';
   }
-
+ 
   function funCard(icon, title, sub, list, dec, unit) {
     var h = '<div class="fc"><h3>' + icon + ' ' + title + '</h3><div class="sub">' + esc(sub) + '</div>';
     if (!list.length) {
@@ -891,9 +942,9 @@ $template = @'
     }
     return h + '</div>';
   }
-
+ 
   function initials(n) { return esc(String(n).slice(0, 2).toUpperCase()); }
-
+ 
   function avatarHtml(n) {
     var uuid = (DATA.avatars || {})[n];
     var c = NICK_COLORS[n] || '#3ddc97';
@@ -901,16 +952,16 @@ $template = @'
     if (uuid) h += '<img src="https://mc-heads.net/avatar/' + uuid + '/64" alt="" loading="lazy" onerror="this.remove()">';
     return h + '</span>';
   }
-
+ 
   function viewOverview() {
     var vals = valuesFor('all'), nicks = sortedNicks(vals);
     var D = {};
     nicks.forEach(function (n) { D[n] = derive(vals[n]); });
     function sum(k) { return nicks.reduce(function (s, n) { return s + D[n][k]; }, 0); }
-
+ 
     var h = '<div class="fun">';
     h += '<div class="ov-head"><h2>Forever Reeds dashboard</h2><p>Lifetime totals across ' + nicks.length + ' tracked player' + (nicks.length === 1 ? '' : 's') + ' · updated __UPDATED__</p></div>';
-
+ 
     var hero = [
       [fmt(sum('hours'), 0) + ' h', '= ' + fmt(sum('hours') / 24, 1) + ' days played'],
       [fmt(sum('deaths')), 'total deaths'],
@@ -922,7 +973,7 @@ $template = @'
     h += '<div class="kpis">';
     hero.forEach(function (k) { h += '<div class="kpi"><b>' + k[0] + '</b><span>' + k[1] + '</span></div>'; });
     h += '</div>';
-
+ 
     var wv = valuesFor('week'), wn = Object.keys(wv);
     if (wn.length) {
       var WD = {};
@@ -937,7 +988,7 @@ $template = @'
           '</div></div>';
       }
     }
-
+ 
     h += '<div class="ov-section"><h3>Players</h3><div class="roster">';
     nicks.forEach(function (n, i) {
       h += '<div class="rp">' + avatarHtml(n) +
@@ -945,7 +996,7 @@ $template = @'
         '<div class="rp-sub">' + fmt(D[n].hours, 1) + ' h played · ' + fmt(D[n].deaths) + ' deaths</div></div></div>';
     });
     h += '</div></div>';
-
+ 
     var deaths = DATA.deaths || [];
     if (deaths.length) {
       h += '<div class="ov-section"><h3>Latest deaths</h3><div class="ov-deaths">';
@@ -954,7 +1005,7 @@ $template = @'
       });
       h += '</div><button class="ov-more" onclick="window.__goto(\'deaths\')">See all deaths →</button></div>';
     }
-
+ 
     var tiles = [
       { v: 'stats', i: '📈', t: 'Full stats table', s: 'Every tracked statistic, side by side' },
       { v: 'fun', i: '✨', t: 'Fun facts', s: 'Quirky leaderboards & awards' },
@@ -967,15 +1018,15 @@ $template = @'
       h += '<button class="ov-tile" onclick="window.__goto(\'' + x.v + '\')"><div class="ti">' + x.i + '</div><h4>' + x.t + '</h4><p>' + x.s + '</p></button>';
     });
     h += '</div></div>';
-
+ 
     return h + '</div>';
   }
-
+ 
   function viewFun(vals, nicks) {
     var D = {};
     nicks.forEach(function (n) { D[n] = derive(vals[n]); });
     function sum(k) { return nicks.reduce(function (s, n) { return s + D[n][k]; }, 0); }
-
+ 
     var kp = [
       [fmt(sum('hours'), 1) + ' h', '= ' + fmt(sum('hours') / 24, 1) + ' days played'], [fmt(sum('mined')), 'blocks mined'], [fmt(sum('mobKills')), 'mobs slain'],
       [fmt(sum('distKm'), 1), 'km travelled'], [fmt(sum('crafted')), 'items crafted'], [fmt(sum('deaths')), 'deaths']
@@ -983,7 +1034,7 @@ $template = @'
     var h = '<div class="fun"><div class="kpis">';
     kp.forEach(function (k) { h += '<div class="kpi"><b>' + k[0] + '</b><span>' + k[1] + '</span></div>'; });
     h += '</div><div class="grid">';
-
+ 
     FUN.forEach(function (m) {
       var list = [];
       nicks.forEach(function (n) {
@@ -993,7 +1044,7 @@ $template = @'
       list.sort(function (a, b) { return b.v - a.v; });
       h += funCard(m.i, m.t, m.s, list, m.dec, m.u);
     });
-
+ 
     // Co zabilo hráče nejčastěji (součet přes všechny hráče)
     var kb = {};
     nicks.forEach(function (n) {
@@ -1003,10 +1054,10 @@ $template = @'
       .filter(function (e) { return e.v > 0; })
       .sort(function (a, b) { return b.v - a.v; });
     h += funCard('☠️', 'Deadliest mobs', 'what killed players most (server total)', killers, 0, 'deaths');
-
+ 
     return h + '</div></div>';
   }
-
+ 
   function deathCause(m) {
     m = String(m).replace(/^was /, '');
     return m.charAt(0).toUpperCase() + m.slice(1);
@@ -1015,11 +1066,11 @@ $template = @'
     var x = / by (.+?)(?: using .*)?$/.exec(m);
     return x ? x[1] : deathCause(m);
   }
-
+ 
   function viewDeaths() {
     var all = DATA.deaths || [];
     var info = DATA.deathsInfo || {};
-
+ 
     var names = {};
     all.forEach(function (d) { names[d.n] = (names[d.n] || 0) + 1; });
     var sel = el('deathPlayer');
@@ -1028,11 +1079,11 @@ $template = @'
     sel.innerHTML = opts;
     if (!names[ui.dp]) ui.dp = '';
     sel.value = ui.dp;
-
+ 
     if (!all.length) return '<div class="empty">No deaths found in the server logs yet.</div>';
-
+ 
     var list = ui.dp ? all.filter(function (d) { return d.n === ui.dp; }) : all;
-
+ 
     var byPlayer = {}, byCause = {};
     list.forEach(function (d) {
       byPlayer[d.n] = (byPlayer[d.n] || 0) + 1;
@@ -1043,27 +1094,27 @@ $template = @'
       return Object.keys(o).map(function (k) { return { n: k, v: o[k] }; }).sort(function (a, b) { return b.v - a.v; });
     }
     var rp = ranked(byPlayer), rc = ranked(byCause);
-
+ 
     var h = '<div class="fun"><div class="kpis">' +
       '<div class="kpi"><b>' + fmt(list.length) + '</b><span>deaths' + (ui.dp ? ' · ' + nick(ui.dp) : ' in total') + '</span></div>' +
       '<div class="kpi"><b>' + esc(list[0].t.slice(0, 16)) + '</b><span>latest death' + (ui.dp ? '' : ' · ' + nick(list[0].n)) + '</span></div>' +
       '<div class="kpi"><b>' + esc(rc[0].n) + '</b><span>most common cause (' + rc[0].v + '×)</span></div>' +
       '</div>';
-
+ 
     h += '<div class="note">From server logs' + (info.from ? ' (since ' + esc(info.from) + ')' : '') + ' · times as written in the log</div>';
-
+ 
     h += '<div class="grid">';
     if (!ui.dp) h += funCard('💀', 'Most deaths', 'per player, from logs', rp, 0, 'deaths');
     h += funCard('☠️', 'Deadliest causes', ui.dp ? 'what killed ' + ui.dp : 'what killed players most', rc, 0, 'deaths');
     h += '</div>';
-
+ 
     h += '<div class="dtw"><table class="dt"><thead><tr><th>Time of death</th><th>Player</th><th>Cause</th></tr></thead><tbody>';
     list.forEach(function (d) {
       h += '<tr><td class="when">' + esc(d.t) + '</td><td class="who">' + nick(d.n) + '</td><td class="cause">' + esc(deathCause(d.m)) + '</td></tr>';
     });
     return h + '</tbody></table></div></div>';
   }
-
+ 
   var DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   var DOW_LONG = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1079,21 +1130,21 @@ $template = @'
     [0, 0.15, 0.35, 0.6, 1].forEach(function (t) { h += '<i style="background:' + heat(t, 1) + '"></i>'; });
     return h + 'More</div>';
   }
-
+ 
   function viewActivity() {
     var A = DATA.activity || {};
     var H = A.hours || {}, D = A.days || {}, S = A.sessions || {};
     var names = Object.keys(H).sort(function (a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); });
-
+ 
     var sel = el('actPlayer');
     var opts = '<option value="">All players</option>';
     names.forEach(function (n) { opts += '<option value="' + esc(n) + '">' + esc(n) + '</option>'; });
     sel.innerHTML = opts;
     if (names.indexOf(ui.ap) < 0) ui.ap = '';
     sel.value = ui.ap;
-
+ 
     if (!names.length) return '<div class="empty">No activity found in the server logs yet.</div>';
-
+ 
     var pick = ui.ap ? [ui.ap] : names;
     var grid = [], i;
     for (i = 0; i < 168; i++) grid.push(0);
@@ -1105,13 +1156,13 @@ $template = @'
       for (var k in dd) days[k] = (days[k] || 0) + dd[k];
       sessions += S[n] || 0;
     });
-
+ 
     var total = 0, maxCell = 0, maxIdx = 0;
     for (i = 0; i < 168; i++) { total += grid[i]; if (grid[i] > maxCell) { maxCell = grid[i]; maxIdx = i; } }
     var maxDay = 0, maxDayKey = '';
     for (var dk in days) if (days[dk] > maxDay) { maxDay = days[dk]; maxDayKey = dk; }
     if (!total) return '<div class="empty">No activity for this player yet.</div>';
-
+ 
     var bd = maxDayKey ? parseYmd(maxDayKey) : null;
     var h = '<div class="fun"><div class="kpis">' +
       '<div class="kpi"><b>' + fmt(total / 60, 1) + ' h</b><span>online' + (ui.ap ? ' · ' + nick(ui.ap) : ' (all players together)') + '</span></div>' +
@@ -1119,9 +1170,9 @@ $template = @'
       '<div class="kpi"><b>' + DOW[Math.floor(maxIdx / 24)] + ' ' + (maxIdx % 24) + ':00</b><span>busiest hour of the week</span></div>' +
       '<div class="kpi"><b>' + (bd ? bd.getDate() + '. ' + (bd.getMonth() + 1) + '. ' + bd.getFullYear() : '—') + '</b><span>busiest day · ' + fmt(maxDay / 60, 1) + ' h</span></div>' +
       '</div>';
-
+ 
     h += '<div class="note">From server logs (join / leave times) · times as written in the log</div>';
-
+ 
     // 1) den v týdnu × hodina
     h += '<div class="apanel"><h3>🕒 When they play</h3><div class="sub">hours online by weekday and hour of day, all dates added together</div><div class="hm"><div class="hm-g"><span></span>';
     for (var hr = 0; hr < 24; hr++) h += '<span class="hl">' + (hr % 3 === 0 ? hr : '') + '</span>';
@@ -1133,7 +1184,7 @@ $template = @'
       }
     }
     h += '</div>' + legend() + '</div></div>';
-
+ 
     // 2) kalendář po dnech
     var allDays = Object.keys(days).sort();
     var first = parseYmd(allDays[0]);
@@ -1143,7 +1194,7 @@ $template = @'
     if (now > last) last = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     var cur = new Date(first.getFullYear(), first.getMonth(), first.getDate());
     cur.setDate(cur.getDate() - ((cur.getDay() + 6) % 7));        // pondělí
-
+ 
     var cal = '<div class="wk"><span class="wl"></span>';
     for (d = 0; d < 7; d++) cal += '<span class="wd">' + (d % 2 === 0 ? DOW[d] : '') + '</span>';
     cal += '</div>';
@@ -1163,10 +1214,10 @@ $template = @'
       wi++;
     }
     h += '<div class="apanel"><h3>📅 Day by day</h3><div class="sub">hours online per day</div><div class="cal-wrap"><div class="cal">' + cal + '</div></div>' + legend() + '</div>';
-
+ 
     return h + '</div>';
   }
-
+ 
   function setActive(selector, attr, value) {
     var btns = document.querySelectorAll(selector);
     for (var i = 0; i < btns.length; i++) {
@@ -1175,12 +1226,12 @@ $template = @'
       btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
     }
   }
-
+ 
   function update() {
     var isMap = ui.view === 'map', isStats = ui.view === 'stats', isDeaths = ui.view === 'deaths', isAct = ui.view === 'activity', isOverview = ui.view === 'overview';
     setActive('#main-tabs .tab-btn', 'data-view', ui.view);
     setActive('#period-tabs .tab-btn', 'data-period', ui.period);
-
+ 
     el('toolbar').hidden = isMap;
     el('statsControls').hidden = !isStats;
     el('deathControls').hidden = !isDeaths;
@@ -1190,7 +1241,7 @@ $template = @'
     el('cat').style.display = ui.showAll ? '' : 'none';
     el('view-data').style.display = isMap ? 'none' : 'block';
     el('view-map').style.display = isMap ? 'block' : 'none';
-
+ 
     if (isMap) {
       var frame = el('map-frame');
       if (!frame.getAttribute('src')) frame.setAttribute('src', frame.getAttribute('data-src'));
@@ -1213,7 +1264,7 @@ $template = @'
     }
     try { history.replaceState(null, '', '#' + ui.view + '/' + ui.period); } catch (e) {}
   }
-
+ 
   function bind() {
     var vb = document.querySelectorAll('#main-tabs .tab-btn');
     for (var i = 0; i < vb.length; i++) vb[i].addEventListener('click', function () { ui.view = this.getAttribute('data-view'); update(); window.scrollTo(0, 0); });
@@ -1227,7 +1278,7 @@ $template = @'
     if (mq.addEventListener) mq.addEventListener('change', update);
     else if (mq.addListener) mq.addListener(update);
   }
-
+ 
   var parts = location.hash.replace('#', '').split('/');
   if (['overview', 'stats', 'fun', 'deaths', 'activity', 'map'].indexOf(parts[0]) >= 0) ui.view = parts[0];
   if (['all', 'month', 'week', 'day'].indexOf(parts[1]) >= 0) ui.period = parts[1];
@@ -1238,7 +1289,8 @@ $template = @'
 </body>
 </html>
 '@
-
+ 
 $html = $template.Replace('__UPDATED__', $updated).Replace('__DATA__', $dataJson)
 [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'index.html'), $html, [System.Text.UTF8Encoding]::new($false))
 Write-Host "index.html vygenerován ($($players.Count) hráčů, snapshotů: $($snaps.Count), smrtí: $($deaths.Count), sezení: $($sessions.Count))"
+ 
